@@ -1,50 +1,102 @@
 package reconstruct_loki
 
 import (
-	"slices"
+	"encoding/json"
+	"regexp"
 
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
-func applyJSONStringAttribute(stream []byte, pathPrefix, keyPrefix, jsonStr string, skip []string) []byte {
-	if !gjson.Valid(jsonStr) {
-		return stream
+// Loki per-entry structured metadata limits (defaults). Stay safely under them
+// and spill any overflow into the log line rather than dropping the entry.
+const (
+	maxMetadataEntries = 128
+	maxMetadataBytes   = 60 * 1024 // headroom under Loki's 64KB cap
+)
+
+// Loki structured metadata keys must look like label names.
+var keySanitizer = regexp.MustCompile(`[^A-Za-z0-9_]`)
+
+// buildLineObject produces a single, always-valid JSON object that carries the
+// full log payload: an optional base object, every attribute (structure
+// preserved via json.RawMessage), and the original message. This becomes the
+// Loki log line so all fields remain queryable with `| json`.
+func buildLineObject(baseJSON []byte, attrs map[string]string, message string) []byte {
+	obj := map[string]json.RawMessage{}
+
+	if len(baseJSON) > 0 && json.Valid(baseJSON) {
+		// Ignore errors: if baseJSON is not an object, obj simply stays empty.
+		_ = json.Unmarshal(baseJSON, &obj)
 	}
-	return flattenToStream(stream, pathPrefix, keyPrefix, gjson.Parse(jsonStr), skip)
+
+	for k, v := range attrs {
+		if json.Valid([]byte(v)) {
+			obj[k] = json.RawMessage(v)
+		} else {
+			b, _ := json.Marshal(v)
+			obj[k] = b
+		}
+	}
+
+	if message != "" {
+		if _, exists := obj["message"]; !exists {
+			b, _ := json.Marshal(message)
+			obj["message"] = b
+		}
+	}
+
+	out, err := json.Marshal(obj)
+	if err != nil {
+		// Guaranteed-valid fallback so a single bad value can never break JSON.
+		b, _ := json.Marshal(message)
+		return b
+	}
+
+	return out
 }
 
-func applyJSONBytesAttributes(stream []byte, pathPrefix string, jsonBytes []byte, skip []string) []byte {
-	if !gjson.ValidBytes(jsonBytes) {
-		return stream
-	}
-	return flattenToStream(stream, pathPrefix, "", gjson.ParseBytes(jsonBytes), skip)
-}
+// buildMetadata returns a flat string->string JSON object for the allowlisted
+// fields only. Values are read (never written) via gjson/labels, keys are
+// sanitized, and the result is marshaled with encoding/json so it is always
+// valid and within Loki's per-entry caps.
+func buildMetadata(lineJSON []byte, labels map[string]string) []byte {
+	meta := map[string]string{}
+	size := 0
 
-func flattenToStream(stream []byte, pathPrefix, keyPrefix string, value gjson.Result, skip []string) []byte {
-	switch value.Type {
-	case gjson.JSON:
-		switch {
-		case value.IsObject():
-			value.ForEach(func(key, val gjson.Result) bool {
-				newKey := key.String()
-				if keyPrefix != "" {
-					newKey = keyPrefix + "__" + key.String()
-				}
-				stream = flattenToStream(stream, pathPrefix, newKey, val, skip)
-				return true
-			})
-		case value.IsArray():
-			value.ForEach(func(key, val gjson.Result) bool {
-				stream = flattenToStream(stream, pathPrefix, keyPrefix+"_"+key.String(), val, skip)
-				return true
-			})
+	for _, path := range metadataAllowlist {
+		if len(meta) >= maxMetadataEntries {
+			break
 		}
-	default:
-		if len(skip) > 0 && slices.Contains(skip, keyPrefix) {
-			return stream
+
+		var (
+			val   string
+			found bool
+		)
+
+		if lv, ok := labels[path]; ok {
+			val, found = lv, true
+		} else if res := gjson.GetBytes(lineJSON, path); res.Exists() {
+			val, found = res.String(), true
 		}
-		stream, _ = sjson.SetBytes(stream, (pathPrefix + "." + keyPrefix), value.String())
+
+		if !found {
+			continue
+		}
+
+		key := keySanitizer.ReplaceAllString(path, "_")
+
+		if size+len(key)+len(val) > maxMetadataBytes {
+			continue
+		}
+
+		meta[key] = val
+		size += len(key) + len(val)
 	}
-	return stream
+
+	out, err := json.Marshal(meta)
+	if err != nil {
+		return []byte(`{}`)
+	}
+
+	return out
 }

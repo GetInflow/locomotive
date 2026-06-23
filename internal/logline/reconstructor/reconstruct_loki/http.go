@@ -26,9 +26,11 @@ func HttpLogStreams(logs []http_logs.DeploymentHttpLogWithMetadata) ([]byte, err
 		timestamp := strconv.FormatInt(logs[i].Timestamp.UnixNano(), 10)
 
 		stream, _ = sjson.SetBytes(stream, "values.0.0", timestamp)
-		stream, _ = sjson.SetBytes(stream, "values.0.1", logs[i].Path)
 
-		stream = applyJSONBytesAttributes(stream, "values.0.2", logs[i].Log, httpAttributesToSkip)
+		lineJSON := buildLineObject(logs[i].Log, map[string]string{"path": strconv.Quote(logs[i].Path)}, "")
+
+		stream, _ = sjson.SetBytes(stream, "values.0.1", string(lineJSON))
+		stream, _ = sjson.SetRawBytes(stream, "values.0.2", buildMetadata(lineJSON, logs[i].Metadata))
 
 		streamObjects = append(streamObjects, stream)
 	}

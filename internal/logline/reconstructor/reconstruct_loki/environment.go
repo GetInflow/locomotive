@@ -28,11 +28,16 @@ func EnvironmentLogStreams(logs []environment_logs.EnvironmentLogWithMetadata) (
 		timestamp := strconv.FormatInt(cmp.Or(reconstructor.TryExtractTimestamp(logs[i]), logs[i].Log.Timestamp).UnixNano(), 10)
 
 		stream, _ = sjson.SetBytes(stream, "values.0.0", timestamp)
-		stream, _ = sjson.SetBytes(stream, "values.0.1", util.StripAnsi(logs[i].Log.Message))
 
+		attrs := make(map[string]string, len(logs[i].Log.Attributes))
 		for j := range logs[i].Log.Attributes {
-			stream = applyJSONStringAttribute(stream, "values.0.2", logs[i].Log.Attributes[j].Key, logs[i].Log.Attributes[j].Value, nil)
+			attrs[logs[i].Log.Attributes[j].Key] = logs[i].Log.Attributes[j].Value
 		}
+
+		lineJSON := buildLineObject(nil, attrs, util.StripAnsi(logs[i].Log.Message))
+
+		stream, _ = sjson.SetBytes(stream, "values.0.1", string(lineJSON))
+		stream, _ = sjson.SetRawBytes(stream, "values.0.2", buildMetadata(lineJSON, logs[i].Metadata))
 
 		streamObjects = append(streamObjects, stream)
 	}
